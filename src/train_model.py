@@ -1,8 +1,9 @@
 import pandas as pd
 import pickle
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import train_test_split, RandomizedSearchCV
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import classification_report
+
 
 # ── STEP 1: Load the processed data ───────────────────────────────────────────
 # We load the cleaned file created by preprocessing.py — not the raw survey.
@@ -46,44 +47,117 @@ def split_train_test(X, y):
     return X_train, X_test, y_train, y_test
 
 
-# ── STEP 4: Train the model ────────────────────────────────────────────────────
-# RandomForestClassifier builds many decision trees and combines their votes.
+# ── STEP 4: Train baseline model ──────────────────────────────────────────────
+# This is the same model we had before — default settings, no tuning.
+# We keep it as a reference point to compare against the tuned version.
 #
 # class_weight="balanced" → the key fix for our imbalanced data.
 # It tells the model: "pay more attention to the rare class (not employed)."
-# Without it, the model would just predict "employed" for everyone and stop trying.
-#
-# n_estimators=100 → build 100 trees. More trees = more stable predictions.
-# random_state=42  → so results are reproducible.
 
-def train(X_train, y_train):
+def train_baseline(X_train, y_train):
     model = RandomForestClassifier(
         n_estimators=100,
         class_weight="balanced",
         random_state=42
     )
     model.fit(X_train, y_train)
-    print("Model trained.")
+    print("Baseline model trained.")
     return model
 
 
-# ── STEP 5: Evaluate on the test set ──────────────────────────────────────────
-# We ask the model to predict on rows it has never seen before.
-# classification_report shows:
-#   - precision: when the model says "employed", how often is it right?
-#   - recall: of all actually employed people, how many did it catch?
-#   - f1-score: a balance between precision and recall
+# ── STEP 5: Hyperparameter tuning with RandomizedSearchCV ─────────────────────
+#
+# WHAT IS A HYPERPARAMETER?
+#   A setting you choose before training — the model can't learn it from data.
+#   Example: how many trees to build (n_estimators). The model doesn't decide
+#   this itself; you pick it. Picking well = better model.
+#
+# WHY RANDOMIZED SEARCH AND NOT JUST GUESSING?
+#   Random Forest has ~5 hyperparameters, each with multiple options.
+#   Testing all combinations (5^5 = 3125) takes forever.
+#   RandomizedSearchCV picks N random combinations and tests only those.
+#   You get most of the benefit in a fraction of the time.
+#
+# HOW DOES IT EVALUATE EACH COMBINATION — CROSS-VALIDATION (cv=5)?
+#   For each combination, it doesn't just train once (that could be lucky).
+#   It splits the training data into 5 chunks and runs 5 times:
+#
+#     Run 1: train on chunks [2,3,4,5] → test on chunk [1]
+#     Run 2: train on chunks [1,3,4,5] → test on chunk [2]
+#     ...
+#     Final score = average of all 5 runs
+#
+#   This gives a reliable estimate of real performance — not just one lucky split.
+#
+# WHY SCORING="f1_macro"?
+#   Our data is 93% employed / 7% not employed.
+#   Accuracy is misleading here — a model that always says "employed" gets 93%.
+#   f1_macro averages the F1 score of BOTH classes equally, so the model
+#   is forced to perform well on the rare class too, not just the common one.
+#
+# WHAT EACH HYPERPARAMETER CONTROLS:
+#   n_estimators    → how many trees to build. More = more stable but slower.
+#   max_depth       → how deep each tree can grow. Deep trees memorize data
+#                     (overfit); shallow trees might miss patterns (underfit).
+#                     None = unlimited depth.
+#   min_samples_split → minimum rows needed to split a node. Higher = simpler
+#                     trees, less overfitting.
+#   min_samples_leaf  → minimum rows required at a leaf (end node). Higher =
+#                     smoother predictions.
+#   max_features    → how many features each tree considers at each split.
+#                     "sqrt" = square root of total features (classic default).
+#                     "log2" = log2 of total features (even fewer, more random).
 
-def evaluate(model, X_test, y_test):
+def tune_hyperparameters(X_train, y_train, n_iter=50):
+    # Define the ranges to search over
+    param_grid = {
+        "n_estimators":     [50, 100, 200, 300, 500],
+        "max_depth":        [None, 10, 20, 30, 40],
+        "min_samples_split":[2, 5, 10],
+        "min_samples_leaf": [1, 2, 4],
+        "max_features":     ["sqrt", "log2"],
+    }
+
+    base_model = RandomForestClassifier(
+        class_weight="balanced",  # always keep this — it's essential for our imbalance
+        random_state=42
+    )
+
+    search = RandomizedSearchCV(
+        estimator   = base_model,
+        param_distributions = param_grid,
+        n_iter      = n_iter,   # try 50 random combinations out of all possible ones
+        cv          = 5,        # 5-fold cross-validation for each combination
+        scoring     = "f1_macro",  # optimize for balanced performance on both classes
+        n_jobs      = -1,       # use all CPU cores to run folds in parallel → faster
+        random_state= 42,       # reproducible random sampling
+        verbose     = 1         # print progress so you can see it's working
+    )
+
+    print(f"\nSearching over {n_iter} random combinations (5-fold CV each)...")
+    print("This may take a few minutes...\n")
+    search.fit(X_train, y_train)
+
+    print(f"\n── Best hyperparameters found ────────────────────────")
+    for param, value in search.best_params_.items():
+        print(f"  {param:<22} {value}")
+    print(f"\n  Best CV f1_macro score: {search.best_score_:.4f}")
+
+    return search.best_estimator_  # the already-trained model with best params
+
+
+# ── STEP 6: Evaluate and compare ──────────────────────────────────────────────
+# Print a classification report with a label so we can compare baseline vs tuned.
+
+def evaluate(model, X_test, y_test, label="Model"):
     predictions = model.predict(X_test)
-    print("\n── Evaluation on test set ──")
+    print(f"\n── {label} — Evaluation on test set ──")
     print(classification_report(y_test, predictions, target_names=["not employed", "employed"]))
 
 
-# ── STEP 6: Save the model ────────────────────────────────────────────────────
+# ── STEP 7: Save the model ────────────────────────────────────────────────────
 # We save the trained model to a file so we can load it later in evaluate.py
 # without having to retrain from scratch every time.
-# pickle is Python's built-in way to save any object to a file.
 
 def save_model(model, filepath):
     with open(filepath, "wb") as f:
@@ -97,6 +171,14 @@ if __name__ == "__main__":
     df = load_processed("data/processed.csv")
     X, y = split_X_y(df)
     X_train, X_test, y_train, y_test = split_train_test(X, y)
-    model = train(X_train, y_train)
-    evaluate(model, X_test, y_test)
-    save_model(model, "data/model.pkl")
+
+    # Train baseline (old model, for comparison)
+    baseline = train_baseline(X_train, y_train)
+    evaluate(baseline, X_test, y_test, label="Baseline (default params)")
+
+    # Tune and get best model
+    best_model = tune_hyperparameters(X_train, y_train, n_iter=50)
+    evaluate(best_model, X_test, y_test, label="Tuned model")
+
+    # Save the tuned model (overwrites old one)
+    save_model(best_model, "data/model.pkl")
